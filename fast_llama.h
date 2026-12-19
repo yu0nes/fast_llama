@@ -75,6 +75,12 @@ typedef struct {
 
 typedef struct {
   uint16_t d;      /* fp16 delta */
+  uint8_t  qh[4];  /* 32 x 5th bit */
+  uint8_t  qs[16]; /* 32 x low 4-bit nibbles */
+} flBlockQ5_0;     /* 22 bytes / 32 elements */
+
+typedef struct {
+  uint16_t d;      /* fp16 delta */
   int8_t   qs[32]; /* 32 x int8 */
 } flBlockQ8_0;     /* 34 bytes / 32 elements */
 
@@ -534,6 +540,7 @@ size_t flTypeBlockSize(flType t) {
     case FL_TYPE_F16:  return 2;
     case FL_TYPE_BF16: return 2;
     case FL_TYPE_Q4_0: return sizeof(flBlockQ4_0);
+    case FL_TYPE_Q5_0: return sizeof(flBlockQ5_0);
     case FL_TYPE_Q8_0: return sizeof(flBlockQ8_0);
     case FL_TYPE_Q3_K: return sizeof(flBlockQ3_K);
     case FL_TYPE_Q4_K: return sizeof(flBlockQ4_K);
@@ -550,6 +557,7 @@ size_t flTypeBlockElems(flType t) {
     case FL_TYPE_F16:
     case FL_TYPE_BF16: return 1;
     case FL_TYPE_Q4_0:
+    case FL_TYPE_Q5_0:
     case FL_TYPE_Q8_0: return 32;
     case FL_TYPE_Q3_K:
     case FL_TYPE_Q4_K:
@@ -728,6 +736,25 @@ void flDequantRow(const void *src, flType type, float *dst, size_t k) {
         for (int j = 0; j < 16; j++) {
           int x0 = (b[i].qs[j] & 0x0F) - 8;
           int x1 = (b[i].qs[j] >> 4) - 8;
+          o[j]      = (float)x0 * d;
+          o[j + 16] = (float)x1 * d;
+        }
+      }
+      return;
+    }
+    case FL_TYPE_Q5_0: {
+      const flBlockQ5_0 *b = (const flBlockQ5_0 *)src;
+      size_t nb = k / 32;
+      for (size_t i = 0; i < nb; i++) {
+        float d = flFp16ToF32(b[i].d);
+        uint32_t qh;
+        memcpy(&qh, b[i].qh, sizeof(qh));
+        float *o = dst + i * 32;
+        for (int j = 0; j < 16; j++) {
+          uint8_t xh_0 = ((qh >> (j + 0)) << 4) & 0x10;
+          uint8_t xh_1 = ((qh >> (j + 12))) & 0x10;
+          int x0 = ((b[i].qs[j] & 0x0F) | xh_0) - 16;
+          int x1 = ((b[i].qs[j] >> 4)   | xh_1) - 16;
           o[j]      = (float)x0 * d;
           o[j + 16] = (float)x1 * d;
         }
@@ -4034,26 +4061,28 @@ static inline void fl__eval_rows_1tok(
   for (; r < nr; r++) out[r] = fl__dot_row(wbase + r * rb, wt, cols, x_f32, x_q8k, FL_TYPE_Q8_K);
 }
 
-/* Type-hoisted multi-token single-row evaluator for K-quant experts */
+/* Type-hoisted multi-token single-row evaluator for K-quant experts (with FP32 fallback for non-K dtypes) */
 static inline void fl__eval_row_bt_q8k(
     const void *wrow, flType wt, size_t nb, size_t cols,
-    const flBlockQ8_K *const *xptrs, uint32_t cnt, float *out) {
+    const flBlockQ8_K *const *xptrs, const float *const *xf32, uint32_t cnt, float *out) {
+  if (wt != FL_TYPE_Q3_K && wt != FL_TYPE_Q4_K && wt != FL_TYPE_Q5_K && wt != FL_TYPE_Q6_K) {
+    for (uint32_t t = 0; t < cnt; t++) out[t] = flVecDotScalar(wrow, wt, xf32[t], cols);
+    return;
+  }
   uint32_t t = 0;
   for (; t + 4 <= cnt; t += 4) {
     if (wt == FL_TYPE_Q3_K) fl__vec_dot_q3_K_q8_K_bt(nb, (const flBlockQ3_K *)wrow, xptrs + t, 4, out + t);
     else if (wt == FL_TYPE_Q4_K) fl__vec_dot_q4_K_q8_K_bt(nb, (const flBlockQ4_K *)wrow, xptrs + t, 4, out + t);
     else if (wt == FL_TYPE_Q5_K) fl__vec_dot_q5_K_q8_K_bt(nb, (const flBlockQ5_K *)wrow, xptrs + t, 4, out + t);
-    else if (wt == FL_TYPE_Q6_K) fl__vec_dot_q6_K_q8_K_bt(nb, (const flBlockQ6_K *)wrow, xptrs + t, 4, out + t);
-    else { for (uint32_t k = 0; k < 4; k++) out[t + k] = fl__dot_row(wrow, wt, cols, NULL, xptrs[t + k], FL_TYPE_Q8_K); }
+    else fl__vec_dot_q6_K_q8_K_bt(nb, (const flBlockQ6_K *)wrow, xptrs + t, 4, out + t);
   }
   for (; t + 2 <= cnt; t += 2) {
     if (wt == FL_TYPE_Q3_K) fl__vec_dot_q3_K_q8_K_bt(nb, (const flBlockQ3_K *)wrow, xptrs + t, 2, out + t);
     else if (wt == FL_TYPE_Q4_K) fl__vec_dot_q4_K_q8_K_bt(nb, (const flBlockQ4_K *)wrow, xptrs + t, 2, out + t);
     else if (wt == FL_TYPE_Q5_K) fl__vec_dot_q5_K_q8_K_bt(nb, (const flBlockQ5_K *)wrow, xptrs + t, 2, out + t);
-    else if (wt == FL_TYPE_Q6_K) fl__vec_dot_q6_K_q8_K_bt(nb, (const flBlockQ6_K *)wrow, xptrs + t, 2, out + t);
-    else { for (uint32_t k = 0; k < 2; k++) out[t + k] = fl__dot_row(wrow, wt, cols, NULL, xptrs[t + k], FL_TYPE_Q8_K); }
+    else fl__vec_dot_q6_K_q8_K_bt(nb, (const flBlockQ6_K *)wrow, xptrs + t, 2, out + t);
   }
-  if (t < cnt) out[t] = fl__dot_row(wrow, wt, cols, NULL, xptrs[t], FL_TYPE_Q8_K);
+  if (t < cnt) out[t] = fl__dot_row(wrow, wt, cols, xf32[t], xptrs[t], FL_TYPE_Q8_K);
 }
 
 static void fl__moe_gate_up_task(size_t task_idx, int tid, void *vctx) {
@@ -4145,15 +4174,20 @@ static void fl__moe_batch_gate_up_task(size_t task_idx, int tid, void *vctx) {
     return;
   }
   const flBlockQ8_K *xptrs[32];
-  for (uint32_t t = 0; t < cnt; t++) xptrs[t] = c->x_q8k + (size_t)c->exp_toks[a][t] * nb_embd;
+  const float *xf32[32];
+  for (uint32_t t = 0; t < cnt; t++) {
+    uint32_t bt = c->exp_toks[a][t];
+    xptrs[t] = c->x_q8k + (size_t)bt * nb_embd;
+    xf32[t]  = c->x_f32 + (size_t)bt * c->n_embd;
+  }
   float g_mat[32][64], u_mat[32][64];
   float go[32], uo[32];
   for (size_t i = 0; i < nr; i++) {
-    fl__eval_row_bt_q8k(g_base + i * Wg->row_bytes, Wg->type, nb_embd, c->n_embd, xptrs, cnt, go);
+    fl__eval_row_bt_q8k(g_base + i * Wg->row_bytes, Wg->type, nb_embd, c->n_embd, xptrs, xf32, cnt, go);
     for (uint32_t t = 0; t < cnt; t++) g_mat[t][i] = go[t];
   }
   for (size_t i = 0; i < nr; i++) {
-    fl__eval_row_bt_q8k(u_base + i * Wu->row_bytes, Wu->type, nb_embd, c->n_embd, xptrs, cnt, uo);
+    fl__eval_row_bt_q8k(u_base + i * Wu->row_bytes, Wu->type, nb_embd, c->n_embd, xptrs, xf32, cnt, uo);
     for (uint32_t t = 0; t < cnt; t++) u_mat[t][i] = uo[t];
   }
   for (uint32_t t = 0; t < cnt; t++) {
@@ -4196,10 +4230,14 @@ static void fl__moe_batch_down_task(size_t task_idx, int tid, void *vctx) {
       for (size_t i = 0; i < nr; i++) acc[b0][i] += w0 * tmp[i];
     } else {
       const flBlockQ8_K *mptrs[32];
-      for (uint32_t t = 0; t < cnt; t++) mptrs[t] = c->mid_grp_q8k + (size_t)(off + t) * nb_ff;
+      const float *mf32[32];
+      for (uint32_t t = 0; t < cnt; t++) {
+        mptrs[t] = c->mid_grp_q8k + (size_t)(off + t) * nb_ff;
+        mf32[t]  = c->mid_grp + (size_t)(off + t) * c->n_ff;
+      }
       float o[32];
       for (size_t i = 0; i < nr; i++) {
-        fl__eval_row_bt_q8k(ebase + i * Wd->row_bytes, Wd->type, nb_ff, c->n_ff, mptrs, cnt, o);
+        fl__eval_row_bt_q8k(ebase + i * Wd->row_bytes, Wd->type, nb_ff, c->n_ff, mptrs, mf32, cnt, o);
         for (uint32_t t = 0; t < cnt; t++) acc[c->exp_toks[a][t]][i] += c->exp_tok_w[a][t] * o[t];
       }
     }

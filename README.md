@@ -44,7 +44,7 @@ Server comparison (33-token chat prompt via `web/gateway.py`): `fast_server` **2
 - GCC or Clang (tested with GCC 13.3)
 - `libopenblas-dev` (`cblas.h`, `-lopenblas`), `libm`, `pthread`
 - Python 3 (stdlib only, for `web/gateway.py`)
-- Model: [`Qwen4-35B-A3B-Q3_K_M.gguf`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) at `models/Qwen4-35B-A3B-Q3_K_M.gguf` (gitignored)
+- Model: [`Qwen4-35B-A3B-Q4_K_M.gguf`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) at `models/Qwen4-35B-A3B-Q4_K_M.gguf` (gitignored)
 - Optional: `llama.cpp` built in `llama.cpp/build/bin/` for side-by-side comparison (gitignored)
 
 ---
@@ -71,16 +71,16 @@ make chat-llama              # llama.cpp REPL
 
 ```bash
 # Single-shot generation
-./fast_llama -m models/Qwen4-35B-A3B-Q3_K_M.gguf -p "The capital of France is" -n 24 -c 512 -t 8 --temp 0
+./fast_llama -m models/Qwen4-35B-A3B-Q4_K_M.gguf -p "The capital of France is" -n 24 -c 512 -t 8 --temp 0
 
 # Benchmark + component breakdown + Peak RSS
-./fast_llama -m models/Qwen4-35B-A3B-Q3_K_M.gguf -p "The capital of France is" -n 12 -c 512 -t 8 --temp 0 --bench
+./fast_llama -m models/Qwen4-35B-A3B-Q4_K_M.gguf -p "The capital of France is" -n 12 -c 512 -t 8 --temp 0 --bench
 
 # Optional MTP speculative decoding
-./fast_llama -m models/Qwen4-35B-A3B-Q3_K_M.gguf -p "The capital of France is" -n 24 -c 512 -t 8 --temp 0 --mtp --bench
+./fast_llama -m models/Qwen4-35B-A3B-Q4_K_M.gguf -p "The capital of France is" -n 24 -c 512 -t 8 --temp 0 --mtp --bench
 
 # Ablate RAM/NVMe optimizations
-./fast_llama -m models/Qwen4-35B-A3B-Q3_K_M.gguf -p "The capital of France is" -n 12 -c 512 -t 8 --temp 0 --no-ple-pread --no-prefetch --no-warm-dense --bench
+./fast_llama -m models/Qwen4-35B-A3B-Q4_K_M.gguf -p "The capital of France is" -n 12 -c 512 -t 8 --temp 0 --no-ple-pread --no-prefetch --no-warm-dense --bench
 
 # Head-to-head comparison script vs llama.cpp
 ./bench/compare_llama.sh
@@ -107,7 +107,7 @@ Standalone UI that leaves `fast_llama.h`, `nn.h`, and `fast_llama.c` untouched (
 
 | Flag | Description |
 |---|---|
-| `-m <path>` | GGUF model path (defaults to `models/Qwen4-35B-A3B-Q3_K_M.gguf` if present) |
+| `-m <path>` | GGUF model path (defaults to `models/Qwen4-35B-A3B-Q4_K_M.gguf` if present) |
 | `-i`, `--interactive` | Interactive multi-turn chat mode |
 | `-p <text>` | Prompt text (single-shot mode) |
 | `--chat` | Wrap `-p` in Qwen4 chat template (or enter REPL if no `-p`) |

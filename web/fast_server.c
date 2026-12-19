@@ -1265,7 +1265,7 @@ static void *accept_thread(void *arg) {
 static void usage(const char *prog) {
   fprintf(stderr,
     "Usage: %s [options]\n"
-    "  -m <path>         GGUF model (default: models/Qwen4-35B-A3B-Q3_K_M.gguf)\n"
+    "  -m <path>         GGUF model (default: models/Qwen4-35B-A3B-Q4_K_M.gguf)\n"
     "  --host <addr>     Bind address (default 127.0.0.1)\n"
     "  --port <n>        Port (default 8091)\n"
     "  -c <ctx>          Context size (default 4096)\n"
@@ -1278,7 +1278,7 @@ static void usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
-  S.model_path = "models/Qwen4-35B-A3B-Q3_K_M.gguf";
+  S.model_path = "models/Qwen4-35B-A3B-Q4_K_M.gguf";
   S.host = "127.0.0.1";
   S.port = 8091;
   S.max_ctx = 4096;

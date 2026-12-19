@@ -10,7 +10,7 @@
 static void usage(const char *prog) {
   fprintf(stderr,
     "Usage: %s [-m <model.gguf>] [options]\n"
-    "  -m <path>         GGUF model path (default: models/Qwen4-35B-A3B-Q3_K_M.gguf)\n"
+    "  -m <path>         GGUF model path (default: models/Qwen4-35B-A3B-Q4_K_M.gguf)\n"
     "  -i, --interactive Interactive multi-turn chat mode\n"
     "  -p <text>         Prompt text (single-shot mode)\n"
     "  --chat            Wrap prompt in Qwen4 chat template (or start REPL if no -p)\n"
@@ -131,7 +131,7 @@ int main(int argc, char **argv) {
   }
 
   if (!model_path) {
-    const char *def_model = "models/Qwen4-35B-A3B-Q3_K_M.gguf";
+    const char *def_model = "models/Qwen4-35B-A3B-Q4_K_M.gguf";
     if (access(def_model, R_OK) == 0) model_path = def_model;
     else { usage(argv[0]); return 1; }
   }

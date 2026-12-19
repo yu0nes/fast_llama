@@ -33,7 +33,7 @@ ROOT = os.path.dirname(WEB_DIR)
 MODELS_DIR = os.path.join(ROOT, "models")
 FAST_BIN = os.path.join(WEB_DIR, "fast_server")
 LLAMA_BIN = os.path.join(ROOT, "llama.cpp", "build", "bin", "llama-server")
-DEFAULT_MODEL = os.path.join("models", "Qwen4-35B-A3B-Q3_K_M.gguf")
+DEFAULT_MODEL = os.path.join("models", "Qwen4-35B-A3B-Q4_K_M.gguf")
 
 PORTS = {"fast": 8091, "llama": 8092}
 

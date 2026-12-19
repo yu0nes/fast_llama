@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MODEL="${1:-models/Qwen4-35B-A3B-Q3_K_M.gguf}"
+MODEL="${1:-models/Qwen4-35B-A3B-Q4_K_M.gguf}"
 THREADS="${THREADS:-8}"
 CTX="${CTX:-4096}"
 N_GEN="${N_GEN:-32}"

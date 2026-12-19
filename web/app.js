@@ -484,7 +484,7 @@
     sel.innerHTML = "";
     const models = defaults.models || [];
     if (!models.length) {
-      sel.innerHTML = `<option value="${escHtml(cfg.model || "models/Qwen4-35B-A3B-Q3_K_M.gguf")}">${escHtml(cfg.model || "models/Qwen4-35B-A3B-Q3_K_M.gguf")}</option>`;
+      sel.innerHTML = `<option value="${escHtml(cfg.model || "models/Qwen4-35B-A3B-Q4_K_M.gguf")}">${escHtml(cfg.model || "models/Qwen4-35B-A3B-Q4_K_M.gguf")}</option>`;
     } else {
       for (const m of models) {
         const opt = document.createElement("option");
