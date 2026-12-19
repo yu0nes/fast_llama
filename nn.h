@@ -327,6 +327,8 @@ typedef struct {
 
 static int nn__phys_cpus[NN_MAX_THREADS];
 static int nn__phys_count = 0;
+static int nn__ordered_cpus[NN_MAX_THREADS];
+static int nn__ordered_count = 0;
 
 static struct {
   // Read-mostly dispatch cache line
@@ -380,8 +382,10 @@ static inline void nn__split_aligned(size_t n, int tid, int nt, size_t align,
 
 static int nn__detect_physical_cores(void) {
   nn__phys_count = 0;
+  nn__ordered_count = 0;
 #ifdef __linux__
   int pkgs[256], cores[256], count = 0;
+  int smt_cpus[NN_MAX_THREADS], smt_count = 0;
   for (int cpu = 0; cpu < 256; cpu++) {
     char p_path[128], c_path[128];
     snprintf(p_path, sizeof(p_path), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu);
@@ -407,9 +411,17 @@ static int nn__detect_physical_cores(void) {
       cores[count] = core;
       nn__phys_cpus[count] = cpu;
       count++;
+    } else if (seen && smt_count < NN_MAX_THREADS) {
+      smt_cpus[smt_count++] = cpu;
     }
   }
   nn__phys_count = count;
+  for (int i = 0; i < count && nn__ordered_count < NN_MAX_THREADS; i++) {
+    nn__ordered_cpus[nn__ordered_count++] = nn__phys_cpus[i];
+  }
+  for (int i = 0; i < smt_count && nn__ordered_count < NN_MAX_THREADS; i++) {
+    nn__ordered_cpus[nn__ordered_count++] = smt_cpus[i];
+  }
 #endif
 
   const char *env = getenv("NN_NUM_THREADS");
@@ -429,10 +441,15 @@ static void nn__pin_thread(int tid) {
 #if defined(__linux__) && defined(_GNU_SOURCE)
   const char *np = getenv("NN_NO_PIN");
   if (np && np[0] == '1') return;
-  if (nn__phys_count <= 0) return;
   cpu_set_t set;
   CPU_ZERO(&set);
-  CPU_SET(nn__phys_cpus[tid % nn__phys_count], &set);
+  if (nn__ordered_count > 0) {
+    CPU_SET(nn__ordered_cpus[tid % nn__ordered_count], &set);
+  } else if (nn__phys_count > 0) {
+    CPU_SET(nn__phys_cpus[tid % nn__phys_count], &set);
+  } else {
+    return;
+  }
   (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 #else
   (void)tid;
