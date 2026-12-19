@@ -1,152 +1,189 @@
-# basic_nn (`nn.h`)
+# `fast_llama` (`fast_llama.h`)
 
-A fast, single-header C neural network library (`nn.h`) featuring AVX2+FMA fused kernels, a persistent physical-core `pthread` thread pool, OpenBLAS GEMM, and bundled MNIST training/testing tools plus an interactive Raylib digit-drawing GUI.
+A fast, single-header C11 LLM inference engine (`fast_llama.h`) built on top of `nn.h`, designed to run **Qwen4-35B-A3B** (3-bit GGUF, `qwen4exp` architecture — 56.38B total parameters with MoE + Per-Layer Embeddings) on CPU with RAM-aware NVMe streaming, outperforming `llama.cpp` on both prefill and decode on a laptop Ryzen 7 5825U.
 
-## Highlights
-
-- **Single-header stb-style API**: `#define nn_core` and `#include "nn.h"`.
-- **Precision toggle**: Defaults to `float32` (`nn_real`) for 2× SIMD width and bandwidth, with a compile-time `-DNN_DOUBLE` fallback for full FP64 precision.
-- **Two-regime adaptive multithreading**: Persistent C11-atomic spin-then-park `pthread` pool pinned to physical CPU cores (`openblas_set_num_threads(1)` globally to prevent thread oversubscription). Automatically switches between:
-  - **Regime 1 (data-parallel)**: L2-resident cache-tiled micro-batches with zero-copy inputs and AVX2 gradient reduction.
-  - **Regime 2 (intra-op slab-parallel)**: Layer-by-layer slab-parallel GEMM writing `dW` directly into `ng.weights[l]` with `alpha = 1/B, beta = 0`.
-- **AVX2 + FMA fused kernels**: Vectorized Cody-Waite + degree-6 Horner `expf`/sigmoid (`5.96e-08` max error vs `libm`), fused bias+activation, fused loss+delta+`dB`, fused hidden `act'`+`dB`, and 2×-unrolled algebraically simplified parallel Adam & SGD.
-- **Modern building blocks**: Sigmoid and ReLU activations, MSE and numerically stable Softmax+Cross-Entropy losses, He/Xavier initialization, `xoshiro256**` PRNG, and O(N) index-permuted stochastic mini-batching with parallel gather.
-- **Versioned serialization**: `nnSave` writes v2 (`"nn.h.m2\0"`) storing dtype, activation, and loss metadata; `nnLoad` also reads legacy v1 (`"nn.h.mat"`) FP64 models with automatic `float` ↔ `double` conversion.
-- **Complete tooling**: MNIST trainer (`mnist_trainer.c`), CLI tester (`mnist_tester.c`), interactive Raylib drawing GUI (`gui.c`), ASan/UBSan test suite (`tests/test_nn.c`), and a C vs PyTorch benchmark suite (`bench/`).
+This repository is a fork of [`basic_nn`](https://github.com/yu0nes/basic_nn) (`nn.h`), keeping the full `nn.h` CPU compute foundation, test suite, and MNIST tooling alongside the new LLM engine.
 
 ---
 
-## Benchmarks (`nn.h` vs PyTorch 2.16.0+cpu)
+## Highlights
 
-Measured on an **AMD Ryzen 7 5825U** (8 physical Zen 3 cores, AVX2 + FMA, GCC 13.3).
-- **`nn.h`**: 1-thread OpenBLAS (Zen 3) + persistent 8-core `pthread` pool + AVX2+FMA fused kernels (FP32, 8 threads).
-- **PyTorch**: `2.16.0+cpu` with **Intel MKL 2026.2 + oneDNN v3.14.1** (FP32, 8 threads).
+- **Single-header stb-style C11 engine**: `#define nn_core`, `#define FAST_LLAMA_IMPLEMENTATION`, `#include "fast_llama.h"`.
+- **Zero-copy GGUF v3 loader**: Memory-maps model weights directly with `mmap` and opens in ~`86 ms` with `~5.0 GiB` peak RSS (comfortably inside a 14 GiB RAM laptop for a 27.66 GiB model).
+- **RAM-aware NVMe streaming**:
+  - **Zero-page-cache-pollution PLE (`pread`)**: Reads the 16 × 72-byte `Q4_0` rows of the 11.52 GB `per_layer_token_embd` table via `pread()` instead of polluting the OS page cache, keeping RAM available for dense weights and hot MoE experts.
+  - **Overlapped expert prefetching**: Issues `madvise(MADV_WILLNEED)` on the 8 selected routed experts immediately after the router, overlapping NVMe I/O with the RAM-hot shared expert (`shexp`).
+  - **Dynamic atomic work-stealing (`nnPoolRunDynamic`)**: Steals MoE tiles across physical cores pinned by `nn.h` so cores don't stall on uneven page-fault latencies.
+- **AVX2 + FMA + F16C quantized kernels**: Direct SIMD dot products for all 9 dtypes used in `Qwen4-35B-A3B-Q3_K_M.gguf` (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), with quantize-once `Q8_0`/`Q8_K` input reuse across sibling projections.
+- **Full `qwen4exp` architecture**:
+  - 4-stream **Hyper-Connections** (`hc_mix` / `hc_combine`) and final HC head mixer.
+  - **PLE** 2/3-gram 64-bit XOR hashing (EOS reset) + signed-sqrt sigmoid gate + dilated causal depthwise conv1d (`k=4, d=3`).
+  - **30 Gated DeltaNet** linear-attention layers with AVX2-vectorized recurrence and **sigmoid-gated** RMSNorm.
+  - **10 Qwen Sparse Attention (QSA)** layers (16Q/2KV GQA, Q/K RMSNorm, partial RoPE-64, FP16 KV cache, 4-token pooled-key indexer, sigmoid output gate).
+  - **8-of-256 MoE** + sigmoid-gated shared expert.
+  - Optional **MTP** speculative decoding (`blk.40`, `--mtp`).
+- **Built-in Qwen4 byte-level BPE tokenizer**: Loads directly from GGUF (`tokens`, `merges`, special tokens) with exact token-ID parity against `llama.cpp`.
+- **Interactive multi-turn chat & profiling**: Live streaming REPL (`-i`) preserving KV/DeltaNet/PLE state across turns, with per-response `Prompt` / `Generation` / `Total` timings and a `--bench` component breakdown.
 
-| Workload | `nn.h` (8T FP32) | PyTorch 2.16 (8T FP32) | Speedup |
-|---|---:|---:|---:|
-| **W1** `[784,64,64,10]` Sig+MSE `B=3000` | **3.261 ms** (`303.1 GFLOPS`) | 4.746 ms (`208.3 GFLOPS`) | **1.46× faster** |
-| **W1** `[784,64,64,10]` Sig+MSE `B=256` | **0.372 ms** (`227.0 GFLOPS`) | 0.893 ms (`94.5 GFLOPS`) | **2.40× faster** |
-| **W2** `[784,256,256,10]` ReLU+CE `B=256` | 2.291 ms (`180.2 GFLOPS`) | **1.818 ms** (`227.1 GFLOPS`) | 0.79× |
-| **W2** `[784,256,256,10]` ReLU+CE `B=1024` | **4.653 ms** (`354.9 GFLOPS`)* | 5.842 ms (`282.7 GFLOPS`) | **1.26× faster** |
-| **W3** `[784,512,512,256,10]` ReLU+CE `B=256` | **3.888 ms** (`315.0 GFLOPS`) | 5.027 ms (`243.6 GFLOPS`) | **1.29× faster** |
-| **W3** `[784,512,512,256,10]` ReLU+CE `B=1024` | **11.652 ms** (`420.3 GFLOPS`) | 16.125 ms (`303.7 GFLOPS`) | **1.38× faster** |
-| **W4** `[1024,1024,1024,1024]` ReLU+CE `B=64` | **11.086 ms** (`109.0 GFLOPS`) | 14.389 ms (`84.0 GFLOPS`) | **1.30× faster** |
-| **W4** `[1024,1024,1024,1024]` ReLU+CE `B=512` | **28.230 ms** (`342.3 GFLOPS`) | 35.198 ms (`274.6 GFLOPS`) | **1.25× faster** |
-| **Inference W1** (`N=10000`) | **3.617 ms** (`2.76M samp/s`) | 7.758 ms (`1.29M samp/s`) | **2.15× faster** |
-| **Inference W2** (`N=10000`) | **15.011 ms** (`666k samp/s`) | 23.249 ms (`430k samp/s`) | **1.55× faster** |
+---
 
-*\*From the `[T=8]` thread-scaling sweep; initial sweep row measured `5.643 ms` (`292.7 GFLOPS`).*
+## Benchmarks (`fast_llama.h` vs `llama.cpp`)
 
-### Thread Scaling (`nn.h`, FP32)
+Measured on **AMD Ryzen 7 5825U** (8 physical Zen 3 cores, AVX2 + FMA + F16C, **14 GiB RAM**, CPU-only, no discrete GPU) running **`Qwen4-35B-A3B-Q3_K_M.gguf`** (`27.66 GiB`, `56.38B` total parameters, `8` threads).
 
-| Threads | W2 `B=1024` | Speedup | W4 `B=512` | Speedup |
-|---:|---:|---:|---:|---:|
-| 1 | 12.132 ms (`136.1 GFLOPS`) | 1.00× | 96.904 ms (`99.7 GFLOPS`) | 1.00× |
-| 2 | 7.285 ms (`226.7 GFLOPS`) | 1.67× | 51.982 ms (`185.9 GFLOPS`) | 1.86× |
-| 4 | 5.631 ms (`293.3 GFLOPS`) | 2.15× | 36.411 ms (`265.4 GFLOPS`) | 2.66× |
-| 8 | 4.653 ms (`354.9 GFLOPS`) | 2.61× | 29.777 ms (`324.5 GFLOPS`) | 3.25× |
+- **`llama.cpp`**: commit `075e6c7`, built Release with `-DGGML_NATIVE=ON -DGGML_LLAMAFILE=ON`.
+- **`fast_llama`**: built with `-march=native -mtune=native -O3 -fno-math-errno -fno-trapping-math`.
 
-### End-to-End MNIST
+| Engine | Prefill (`pp5`) | Decode (`tg8` / `tg12`) | Load Time | Peak RSS |
+|---|---:|---:|---:|---:|
+| **`llama.cpp` (`075e6c7`, Native+LLAMAFILE)** | 4.74 tok/s | 2.56 tok/s | — | — |
+| **`fast_llama` (initial v1)** | 1.25 tok/s | 3.05 tok/s | 85.9 ms | 4,648 MB |
+| **`fast_llama` (current)** | **8.35 tok/s** (**1.76× faster**) | **7.49 tok/s** (**2.93× faster**) | **85.8 ms** | **5,147 MB** |
 
-- `500` iterations, batch `3000`, `[784, 64, 64, 10]` (Sigmoid + MSE), 8 threads:
-  - Training time: **`1.908s`** (`0.0038s/iter`, **`786,074 samples/sec`**)
-  - Train accuracy: **`97.86%`**
-  - Test accuracy: **`96.24%`** (`10,000` images)
+Component breakdown for `fast_llama` (`pp5` + `tg12`):
+`ple=0.015s` · `shexp=0.089s` · `qsa=0.171s` · `lmhead=0.237s` · `hc=0.245s` · `moe=0.577s` · `gdn=0.715s`.
+
+**Correctness parity**:
+- Tokenizer IDs match `llama.cpp` identically on test prompts (`9419 1814 11 1092 369 220 17 10 17 30`).
+- Greedy decoding (`--temp 0`) on `"Hello"` matches `llama.cpp` token-for-token (`, I'm trying to use the "Add to Cart"`).
 
 ---
 
 ## Requirements
 
-- GCC or Clang (tested with GCC 13.3 on Linux x86_64)
+- Linux x86_64 CPU with AVX2 + FMA + F16C
+- GCC or Clang (tested with GCC 13.3)
 - `libopenblas-dev` (`cblas.h` and `-lopenblas`)
 - `libm` and `pthread`
-- Raylib (`./include` and `./lib/libraylib.a`) for building `gui`
-- Optional: Python 3 + PyTorch (e.g. in `.venv/`) to run `bench/bench_pytorch.py`
+- Model: [`Qwen4-35B-A3B-Q3_K_M.gguf`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) placed at `models/Qwen4-35B-A3B-Q3_K_M.gguf` (gitignored)
+- Optional (for side-by-side comparison): `llama.cpp` cloned and built in `llama.cpp/build/bin/` (gitignored)
+- Optional (for `gui` target): Raylib (`./include` and `./lib/libraylib.a`)
+
+---
 
 ## Quick Start
 
+### 1. Build `fast_llama`
+
 ```bash
-# Build mnist_trainer, mnist_tester, and gui
-make
-
-# Run ASan + UBSan unit tests (FP32 default and FP64 fallback)
-make test
-make test-double
-
-# Run the C benchmark suite
-make bench
-
-# Run the matching PyTorch benchmark (requires PyTorch in .venv)
-.venv/bin/python bench/bench_pytorch.py
-
-# Train and evaluate on MNIST
-./mnist_trainer
-./mnist_tester
-
-# Launch the interactive Raylib drawing GUI
-./gui
+make fast_llama
 ```
 
-## Minimal Usage Example
+### 2. Chat interactively (side-by-side with `llama.cpp`)
 
-```c
-#define nn_core
-#include "nn.h"
-
-int main(void) {
-  nnSeed(42);
-  size_t arch[] = {784, 256, 256, 10};
-  size_t l = sizeof(arch) / sizeof(arch[0]);
-
-  nNet nn = nnAllocEx(arch, l, NN_ACT_RELU, NN_LOSS_SOFTMAX_CE);
-  nNet ng = nnAllocEx(arch, l, NN_ACT_RELU, NN_LOSS_SOFTMAX_CE);
-  nNet v  = nnAllocEx(arch, l, NN_ACT_RELU, NN_LOSS_SOFTMAX_CE);
-  nNet m  = nnAllocEx(arch, l, NN_ACT_RELU, NN_LOSS_SOFTMAX_CE);
-  nnRand(nn);
-  nnNull(v);
-  nnNull(m);
-
-  Mat x = matAlloc(256, 784);
-  Mat y = matAlloc(256, 10);
-  // ... fill x and one-hot y ...
-
-  double cost = nnOptimisedBackprop(nn, ng, x, y);
-  nnAdamLearn(nn, ng, v, m, 0.9, 0.999, 1e-3, 1e-8, 0);
-
-  Mat preds = matAlloc(256, 10);
-  nnForwardBatch(nn, x, preds);
-
-  matFree(x); matFree(y); matFree(preds);
-  nnFree(nn); nnFree(ng); nnFree(v); nnFree(m);
-  return 0;
-}
-```
-
-Compile with:
 ```bash
-gcc -march=native -O3 -fno-math-errno -fno-trapping-math -pthread main.c -lopenblas -lm -pthread
+# fast_llama interactive multi-turn chat (shows Prompt / Generation / Total time after each reply)
+make chat-fast
+
+# llama.cpp interactive chat (shows Prompt / Generation t/s after each reply)
+make chat-llama
 ```
-Add `-DNN_DOUBLE` to switch `nn_real` from `float` to `double`.
+
+Inside `fast_llama` chat, use `/reset` to clear context or `/exit` (or `Ctrl-D`) to quit.
+
+### 3. Single-shot, benchmarking & ablation
+
+```bash
+# Single-shot prompt
+./fast_llama -m models/Qwen4-35B-A3B-Q3_K_M.gguf -p "The capital of France is" -n 24 -c 512 -t 8 --temp 0
+
+# Detailed benchmark + component breakdown + Peak RSS
+./fast_llama -m models/Qwen4-35B-A3B-Q3_K_M.gguf -p "The capital of France is" -n 12 -c 512 -t 8 --temp 0 --bench
+
+# Ablate RAM/NVMe optimizations
+./fast_llama -m models/Qwen4-35B-A3B-Q3_K_M.gguf -p "The capital of France is" -n 12 -c 512 -t 8 --temp 0 --no-ple-pread --no-prefetch --no-warm-dense --bench
+
+# Run optional MTP speculative decoding (blk.40)
+./fast_llama -m models/Qwen4-35B-A3B-Q3_K_M.gguf -p "The capital of France is" -n 24 -c 512 -t 8 --temp 0 --mtp --bench
+
+# Full comparison script vs llama.cpp
+./bench/compare_llama.sh
+
+# Compare directly with llama-bench
+./llama.cpp/build/bin/llama-bench -m models/Qwen4-35B-A3B-Q3_K_M.gguf -t 8 -ngl 0 -p 5 -n 8 -r 1
+```
+
+### 4. Tests (no 28 GB model required)
+
+```bash
+make test             # nn.h ASan + UBSan (FP32)
+make test-double      # nn.h ASan + UBSan (FP64)
+make test-fast-llama  # fast_llama.h ASan + UBSan (quant kernels, dynamic pool, PLE hash, RoPE)
+```
+
+---
+
+## CLI Options (`fast_llama`)
+
+| Flag | Description |
+|---|---|
+| `-m <path>` | GGUF model path (defaults to `models/Qwen4-35B-A3B-Q3_K_M.gguf` if present) |
+| `-i`, `--interactive` | Interactive multi-turn chat mode |
+| `-p <text>` | Prompt text (single-shot mode) |
+| `--chat` | Wrap `-p` in Qwen4 chat template (or enter REPL if no `-p`) |
+| `--think` | Enable `<think>` reasoning block in chat template (default: off) |
+| `--tokens <list>` | Comma-separated token IDs (bypass tokenizer) |
+| `--tokenize` | Print token IDs for `-p` and exit |
+| `-n <N>` | Max generated tokens (default: `64` single-shot, `512` interactive) |
+| `-c <ctx>` | Max context length (default: `4096`) |
+| `-t <threads>` | Thread count (default: detected physical cores) |
+| `--temp <f>` | Sampling temperature (default: `0.0` greedy) |
+| `--top-k <k>` | Top-K sampling (default: `40`) |
+| `--top-p <p>` | Top-P sampling (default: `0.95`) |
+| `--seed <u64>` | RNG seed (default: `42`) |
+| `--mtp` | Enable MTP speculative decoding (`blk.40`) |
+| `--bench` | Print detailed timing, component breakdown, and Peak RSS |
+| `--no-timings` | Suppress end-of-response timing footer |
+| `--dump-logits <f>` | Dump top-20 `(token_id, logit)` pairs of the first decode step |
+| `--no-ple-pread` | Use `mmap` instead of `pread()` for the PLE table |
+| `--no-prefetch` | Disable `madvise(MADV_WILLNEED)` expert prefetching |
+| `--no-warm-dense` | Disable `madvise(MADV_WILLNEED)` on dense weights at load |
+
+### Sample Multi-Turn Chat Output
+
+```text
+fast_llama chat | model=models/Qwen4-35B-A3B-Q3_K_M.gguf | threads=8 | ctx=512 | load=81ms | temp=0.00
+Commands: /reset to clear context, /exit (or Ctrl-D) to quit.
+
+> What is the capital of France?
+The capital of France is **Paris**.
+
+It serves as the country's primary political, economic, and cultural center,
+[ Prompt: 6.6 t/s (17 tok, 2.59s) | Generation: 6.6 t/s (24 tok, 3.65s) | Total: 6.24s ]
+
+> What about Germany?
+The capital of Germany is **Berlin**.
+
+It is the country's largest city and serves as the seat of government,
+[ Prompt: 7.8 t/s (15 tok, 1.94s) | Generation: 6.7 t/s (24 tok, 3.59s) | Total: 5.53s ]
+```
+
+---
 
 ## Project Structure
 
 | File | Description |
 |---|---|
-| `nn.h` | Single-header neural network library (matrices, thread pool, AVX2+FMA kernels, backprop, Adam/SGD, serialization) |
-| `mnist.h` | IDX MNIST dataset loader and batched evaluation helpers |
-| `mnist_trainer.c` | Trains a `[784, 64, 64, 10]` network on MNIST and saves `mnistnn` |
-| `mnist_tester.c` | Loads `mnistnn`, reports test accuracy, and inspects individual predictions |
-| `gui.c` | Interactive Raylib canvas for drawing digits and running live predictions |
-| `tests/test_nn.c` | ASan/UBSan unit tests (gradients, parallel regimes, AVX2 sigmoid, Adam, save/load v1 & v2) |
-| `bench/bench_nn.c` | C throughput, GFLOPS, and thread-scaling benchmark suite |
-| `bench/bench_pytorch.py` | Matching PyTorch benchmark script |
-| `Makefile` | Build, test, and benchmark targets |
+| `fast_llama.h` | Single-header C11 LLM inference engine (`qwen4exp`, GGUF v3 loader, BPE tokenizer, AVX2+FMA quant kernels, RAM/NVMe streaming, MTP) |
+| `fast_llama.c` | CLI driver with interactive multi-turn chat, single-shot generation, timings, and `--bench` profiler |
+| `nn.h` | Single-header CPU neural network foundation (aligned arena, pinned thread pool, dynamic work-stealing `nnPoolRunDynamic`, AVX2+FMA vector ops, MLP engine) |
+| `tests/test_fast_llama.c` | ASan/UBSan unit tests for `nn.h` Layer 1 additions, all 9 quantized kernels, PLE hashing, and partial RoPE |
+| `bench/compare_llama.sh` | Reproducible head-to-head comparison script (`fast_llama` vs `llama.cpp`) |
+| `tests/test_nn.c` | ASan/UBSan unit tests for `nn.h` |
+| `bench/bench_nn.c` | `nn.h` throughput, GFLOPS, and thread-scaling benchmark suite |
+| `bench/bench_pytorch.py` | Matching PyTorch benchmark script for `nn.h` |
+| `mnist.h`, `mnist_trainer.c`, `mnist_tester.c`, `gui.c` | Bundled MNIST tooling & Raylib GUI from `nn.h` |
+| `Makefile` | Build, test, benchmark, and chat targets (`fast_llama`, `chat-fast`, `chat-llama`, `test-fast-llama`, `compare-llama`) |
+
+---
 
 ## Origin, Inspiration & AI Assistance
 
-This project started heavily inspired by [Tsoding's neural networks in C series](https://www.youtube.com/playlist?list=PLpM-Dvs8t0VZPZKggcql-MmjaBdZKeDMw) and its single-header `nn.h` style. The core library, matrix/network primitives, backpropagation, Adam optimizer, serialization, and MNIST tooling were built manually first.
+This project started as a fork of [`basic_nn`](https://github.com/yu0nes/basic_nn) (`nn.h`), originally inspired by [Tsoding's neural networks in C series](https://www.youtube.com/playlist?list=PLpM-Dvs8t0VZPZKggcql-MmjaBdZKeDMw). It was then evolved into `fast_llama` to push single-header C CPU inference on modern hybrid MoE models (`Qwen4-35B-A3B`).
 
-After building the main parts of the library manually, AI assistance was also used for various parts of the repository — including bug fixes, test and GUI improvements, the AVX2+FMA and multithreading performance overhaul, the benchmark harness, and documentation.
+AI assistance was used for parts of the repository, including the `fast_llama.h`/`fast_llama.c` implementation, AVX2+FMA optimizations, bug fixes, tests, benchmark scripts, and documentation.
+
+---
 
 ## License
 
