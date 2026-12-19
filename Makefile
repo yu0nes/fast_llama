@@ -32,7 +32,19 @@ bench: bench/bench_nn
 bench/bench_nn: bench/bench_nn.c nn.h
 	$(CC) $(CFLAGS) $< -o $@ $(LIBS)
 
-clean:
-	rm -f mnist_trainer mnist_tester gui tests/test_nn tests/test_nn_double bench/bench_nn *.o
+fast_llama: fast_llama.c fast_llama.h nn.h
+	$(CC) $(CFLAGS) $< -o $@ $(LIBS)
 
-.PHONY: all test test-double bench clean
+test-fast-llama: tests/test_fast_llama
+	./tests/test_fast_llama
+
+tests/test_fast_llama: tests/test_fast_llama.c fast_llama.h nn.h
+	$(CC) -march=native -O2 -g -Wall -Wextra -pthread -D_GNU_SOURCE -fsanitize=address,undefined $< -o $@ $(LIBS)
+
+compare-llama: fast_llama
+	./bench/compare_llama.sh
+
+clean:
+	rm -f mnist_trainer mnist_tester gui fast_llama tests/test_nn tests/test_nn_double tests/test_fast_llama bench/bench_nn *.o
+
+.PHONY: all test test-double test-fast-llama bench compare-llama clean

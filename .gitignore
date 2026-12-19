@@ -61,3 +61,12 @@ modules.order
 Module.symvers
 Mkfile.old
 dkms.conf
+
+# Local LLM benchmark dependencies & built binaries
+llama.cpp/
+models/
+fast_llama
+tests/test_fast_llama
+tests/test_nn_double
+bench/bench_nn
+.venv/

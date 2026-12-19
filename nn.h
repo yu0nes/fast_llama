@@ -90,7 +90,10 @@ void    nnArenaFree(nnArena *a);
 
 // Persistent physical-core pinned thread pool
 typedef void (*nnTaskFn)(int tid, int nthreads, void *ctx);
+typedef void (*nnRangeTaskFn)(size_t task_idx, int tid, void *ctx);
 void nnPoolRun(nnTaskFn fn, void *ctx);
+void nnPoolRunDynamic(size_t n_tasks, size_t chunk, nnRangeTaskFn fn, void *ctx);
+void nnPoolSetSpinIters(int iters); // default 20000
 void nnSetNumThreads(int n); // 0 = auto (physical cores), >=1 = explicit
 int  nnGetNumThreads(void);
 
@@ -103,10 +106,20 @@ void   nnGemm(bool transA, bool transB, size_t M, size_t N, size_t K,
 void   nnGemvNT(size_t M_out, size_t K_in,
                 const nn_real *W, size_t ldw,
                 const nn_real *x, const nn_real *bias, nn_real *y);
-// Single-pass RMSNorm: out[i] = x[i] * rsqrt(mean(x^2) + eps) * (gamma ? gamma[i] : 1)
-void   nnRmsNorm(const nn_real *x, const nn_real *gamma, nn_real *out, size_t n, nn_real eps);
+// Single-pass RMSNorm (safe for in-place out == x): out[i] = x[i] * rsqrt(mean(x^2) + eps) * (gamma ? gamma[i] : 1)
+void   nnRmsNorm(const nn_real *x, const nn_real * __restrict gamma, nn_real *out, size_t n, nn_real eps);
 // Fused SwiGLU elementwise: out[i] = silu(gate[i]) * up[i]
 void   nnSiluMul(const nn_real *gate, const nn_real *up, nn_real *out, size_t n);
+// Additional AVX2+FMA vector math primitives (safe for in-place out == x where applicable)
+nn_real nnDot(const nn_real *a, const nn_real *b, size_t n);
+void    nnAxpy(nn_real *y, const nn_real *x, nn_real a, size_t n);
+void    nnL2Norm(const nn_real *x, nn_real *out, size_t n, nn_real eps);
+void    nnSoftmax(const nn_real *x, nn_real *out, size_t n);
+void    nnSigmoidVec(const nn_real *x, nn_real *out, size_t n);
+void    nnSiluVec(const nn_real *x, nn_real *out, size_t n);
+static inline float nnSoftplusf(float x) {
+  return x > 20.0f ? x : log1pf(expf(x));
+}
 // Numerically stable 2-pass Softmax+Cross-Entropy from sparse int32 targets.
 // Returns total unnormalized loss. If dlogits != NULL, writes (prob - onehot) * grad_scale.
 double nnSoftmaxCrossEntropySparse(const nn_real *logits, size_t ldl,
@@ -328,6 +341,7 @@ static struct {
   bool started;
   bool atexit_reg;
   _Atomic int sleeping;
+  _Atomic int spin_iters;
   _Atomic bool shutdown;
   pthread_mutex_t mu;
   pthread_cond_t cv;
@@ -335,6 +349,7 @@ static struct {
   // Per-worker cache-line-isolated completion flags (zero atomic RMW contention)
   nn__WorkerSlot slots[NN_MAX_THREADS];
 } nn__pool = {
+  .spin_iters = 20000,
   .mu = PTHREAD_MUTEX_INITIALIZER,
   .cv = PTHREAD_COND_INITIALIZER,
 };
@@ -430,7 +445,8 @@ static void *nn__worker_main(void *arg) {
   uint64_t my_gen = 0;
   for (;;) {
     bool wake = false;
-    for (int spin = 0; spin < 20000; spin++) {
+    int max_spin = atomic_load_explicit(&nn__pool.spin_iters, memory_order_relaxed);
+    for (int spin = 0; spin < max_spin; spin++) {
       if (atomic_load_explicit(&nn__pool.gen, memory_order_acquire) != my_gen ||
           atomic_load_explicit(&nn__pool.shutdown, memory_order_acquire)) {
         wake = true;
@@ -553,6 +569,51 @@ void nnPoolRun(nnTaskFn fn, void *ctx) {
       nn__cpu_pause();
     }
   }
+}
+
+void nnPoolSetSpinIters(int iters) {
+  if (iters < 0) iters = 0;
+  atomic_store_explicit(&nn__pool.spin_iters, iters, memory_order_relaxed);
+}
+
+struct nn__DynCtx {
+  _Alignas(64) _Atomic size_t cursor;
+  size_t n_tasks;
+  size_t chunk;
+  nnRangeTaskFn fn;
+  void *user_ctx;
+};
+
+static void nn__dyn_worker(int tid, int nt, void *vctx) {
+  (void)nt;
+  struct nn__DynCtx *c = (struct nn__DynCtx *)vctx;
+  for (;;) {
+    size_t start = atomic_fetch_add_explicit(&c->cursor, c->chunk, memory_order_relaxed);
+    if (start >= c->n_tasks) break;
+    size_t end = start + c->chunk;
+    if (end > c->n_tasks) end = c->n_tasks;
+    for (size_t i = start; i < end; i++) {
+      c->fn(i, tid, c->user_ctx);
+    }
+  }
+}
+
+void nnPoolRunDynamic(size_t n_tasks, size_t chunk, nnRangeTaskFn fn, void *ctx) {
+  if (n_tasks == 0) return;
+  if (chunk == 0) chunk = 1;
+  nn__pool_ensure();
+  if (n_tasks <= 1 || nn__pool.n_threads <= 1) {
+    for (size_t i = 0; i < n_tasks; i++) fn(i, 0, ctx);
+    return;
+  }
+  struct nn__DynCtx dc = {
+    .cursor = 0,
+    .n_tasks = n_tasks,
+    .chunk = chunk,
+    .fn = fn,
+    .user_ctx = ctx,
+  };
+  nnPoolRun(nn__dyn_worker, &dc);
 }
 
 // ---- Activations & AVX2+FMA Vectorized Math ----
@@ -1151,8 +1212,8 @@ void nnGemvNT(size_t M_out, size_t K_in,
   }
 }
 
-void nnRmsNorm(const nn_real * __restrict x, const nn_real * __restrict gamma,
-               nn_real * __restrict out, size_t n, nn_real eps) {
+void nnRmsNorm(const nn_real *x, const nn_real * __restrict gamma,
+               nn_real *out, size_t n, nn_real eps) {
   double ss = 0.0;
   size_t j = 0;
 #ifdef NN_USE_AVX2_F32
@@ -1214,6 +1275,147 @@ void nnSiluMul(const nn_real * __restrict gate, const nn_real * __restrict up,
   }
 #endif
   for (; j < n; j++) out[j] = (gate[j] * nn__sig_scalar(gate[j])) * up[j];
+}
+
+nn_real nnDot(const nn_real *a, const nn_real *b, size_t n) {
+  size_t j = 0;
+#ifdef NN_USE_AVX2_F32
+  __m256 s0 = _mm256_setzero_ps();
+  __m256 s1 = _mm256_setzero_ps();
+  for (; j + 16 <= n; j += 16) {
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), s0);
+    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 8), _mm256_loadu_ps(b + j + 8), s1);
+  }
+  for (; j + 8 <= n; j += 8) {
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), s0);
+  }
+  float acc = nn__hsum256_ps(_mm256_add_ps(s0, s1));
+  for (; j < n; j++) acc += a[j] * b[j];
+  return acc;
+#else
+  double acc = 0.0;
+  for (; j < n; j++) acc += (double)a[j] * (double)b[j];
+  return (nn_real)acc;
+#endif
+}
+
+void nnAxpy(nn_real *y, const nn_real *x, nn_real a, size_t n) {
+  size_t j = 0;
+#ifdef NN_USE_AVX2_F32
+  __m256 va = _mm256_set1_ps(a);
+  for (; j + 16 <= n; j += 16) {
+    _mm256_storeu_ps(y + j, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + j), _mm256_loadu_ps(y + j)));
+    _mm256_storeu_ps(y + j + 8, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + j + 8), _mm256_loadu_ps(y + j + 8)));
+  }
+  for (; j + 8 <= n; j += 8) {
+    _mm256_storeu_ps(y + j, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + j), _mm256_loadu_ps(y + j)));
+  }
+#endif
+  for (; j < n; j++) y[j] += a * x[j];
+}
+
+void nnL2Norm(const nn_real *x, nn_real *out, size_t n, nn_real eps) {
+  double ss = 0.0;
+  size_t j = 0;
+#ifdef NN_USE_AVX2_F32
+  __m256 vss0 = _mm256_setzero_ps();
+  __m256 vss1 = _mm256_setzero_ps();
+  for (; j + 16 <= n; j += 16) {
+    __m256 a0 = _mm256_loadu_ps(x + j);
+    __m256 a1 = _mm256_loadu_ps(x + j + 8);
+    vss0 = _mm256_fmadd_ps(a0, a0, vss0);
+    vss1 = _mm256_fmadd_ps(a1, a1, vss1);
+  }
+  for (; j + 8 <= n; j += 8) {
+    __m256 a0 = _mm256_loadu_ps(x + j);
+    vss0 = _mm256_fmadd_ps(a0, a0, vss0);
+  }
+  ss = (double)nn__hsum256_ps(_mm256_add_ps(vss0, vss1));
+#endif
+  for (; j < n; j++) ss += (double)x[j] * (double)x[j];
+  nn_real inv = (nn_real)(1.0 / sqrt(ss + (double)eps));
+  j = 0;
+#ifdef NN_USE_AVX2_F32
+  __m256 vinv = _mm256_set1_ps(inv);
+  for (; j + 8 <= n; j += 8) {
+    _mm256_storeu_ps(out + j, _mm256_mul_ps(_mm256_loadu_ps(x + j), vinv));
+  }
+#endif
+  for (; j < n; j++) out[j] = x[j] * inv;
+}
+
+void nnSoftmax(const nn_real *x, nn_real *out, size_t n) {
+  if (n == 0) return;
+  nn_real mx = x[0];
+  size_t j = 0;
+#ifdef NN_USE_AVX2_F32
+  if (n >= 8) {
+    __m256 vm = _mm256_loadu_ps(x);
+    j = 8;
+    for (; j + 8 <= n; j += 8) vm = _mm256_max_ps(vm, _mm256_loadu_ps(x + j));
+    mx = nn__hmax256_ps(vm);
+  }
+#endif
+  for (; j < n; j++) if (x[j] > mx) mx = x[j];
+  double sum = 0.0;
+  j = 0;
+#ifdef NN_USE_AVX2_F32
+  if (n >= 8) {
+    __m256 vmx = _mm256_set1_ps(mx);
+    __m256 vsum = _mm256_setzero_ps();
+    for (; j + 8 <= n; j += 8) {
+      __m256 e = nn__exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(x + j), vmx));
+      _mm256_storeu_ps(out + j, e);
+      vsum = _mm256_add_ps(vsum, e);
+    }
+    sum = (double)nn__hsum256_ps(vsum);
+  }
+#endif
+  for (; j < n; j++) {
+    nn_real e = NN_EXP(x[j] - mx);
+    out[j] = e;
+    sum += (double)e;
+  }
+  nn_real inv = (nn_real)(1.0 / sum);
+  j = 0;
+#ifdef NN_USE_AVX2_F32
+  __m256 vinv = _mm256_set1_ps(inv);
+  for (; j + 8 <= n; j += 8) {
+    _mm256_storeu_ps(out + j, _mm256_mul_ps(_mm256_loadu_ps(out + j), vinv));
+  }
+#endif
+  for (; j < n; j++) out[j] *= inv;
+}
+
+void nnSigmoidVec(const nn_real *x, nn_real *out, size_t n) {
+  size_t j = 0;
+#ifdef NN_USE_AVX2_F32
+  for (; j + 16 <= n; j += 16) {
+    _mm256_storeu_ps(out + j, nn__sigmoid256_ps(_mm256_loadu_ps(x + j)));
+    _mm256_storeu_ps(out + j + 8, nn__sigmoid256_ps(_mm256_loadu_ps(x + j + 8)));
+  }
+  for (; j + 8 <= n; j += 8) {
+    _mm256_storeu_ps(out + j, nn__sigmoid256_ps(_mm256_loadu_ps(x + j)));
+  }
+#endif
+  for (; j < n; j++) out[j] = nn__sig_scalar(x[j]);
+}
+
+void nnSiluVec(const nn_real *x, nn_real *out, size_t n) {
+  size_t j = 0;
+#ifdef NN_USE_AVX2_F32
+  for (; j + 16 <= n; j += 16) {
+    __m256 g0 = _mm256_loadu_ps(x + j);
+    __m256 g1 = _mm256_loadu_ps(x + j + 8);
+    _mm256_storeu_ps(out + j, _mm256_mul_ps(g0, nn__sigmoid256_ps(g0)));
+    _mm256_storeu_ps(out + j + 8, _mm256_mul_ps(g1, nn__sigmoid256_ps(g1)));
+  }
+  for (; j + 8 <= n; j += 8) {
+    __m256 g0 = _mm256_loadu_ps(x + j);
+    _mm256_storeu_ps(out + j, _mm256_mul_ps(g0, nn__sigmoid256_ps(g0)));
+  }
+#endif
+  for (; j < n; j++) out[j] = x[j] * nn__sig_scalar(x[j]);
 }
 
 struct nn__SparseCeCtx {
