@@ -16,8 +16,7 @@ Fork of [`basic_nn`](https://github.com/yu0nes/basic_nn) focused on LLM inferenc
 | Engine | Prefill (`pp5`) | Decode (`tg8` / `tg12`) | Load Time | Peak RSS |
 |---|---:|---:|---:|---:|
 | **`llama.cpp` (`075e6c7`, Native+LLAMAFILE)** | 4.74 tok/s | 2.56 tok/s | — | — |
-| **`fast_llama` (initial v1)** | 1.25 tok/s | 3.05 tok/s | 85.9 ms | 4,648 MB |
-| **`fast_llama` (current)** | **16.88 tok/s** (**3.56× faster**) | **8.78 tok/s** (**3.43× faster**) | **98.8 ms** | **5,132 MB** |
+| **`fast_llama`** | **16.88 tok/s** (**3.56× faster**) | **8.78 tok/s** (**3.43× faster**) | **98.8 ms** | **5,132 MB** |
 
 Component breakdown (`pp5` + `tg12`): `ple=0.011s` · `shexp=0.069s` · `qsa=0.133s` · `hc=0.203s` · `lmhead=0.261s` · `moe=0.345s` · `gdn=0.570s`.
 
