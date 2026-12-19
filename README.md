@@ -2,7 +2,7 @@
 
 A fast, single-header C11 LLM inference engine (`fast_llama.h`) built on top of `nn.h`, designed to run **Qwen4-35B-A3B** (3-bit GGUF, `qwen4exp` architecture — 56.38B total parameters with MoE + Per-Layer Embeddings) on CPU with RAM-aware NVMe streaming, outperforming `llama.cpp` on both prefill and decode on a laptop Ryzen 7 5825U.
 
-This repository is a fork of [`basic_nn`](https://github.com/yu0nes/basic_nn) (`nn.h`), keeping the full `nn.h` CPU compute foundation, test suite, and MNIST tooling alongside the new LLM engine.
+This repository is a standalone fork of [`basic_nn`](https://github.com/yu0nes/basic_nn) focused solely on LLM inference (`fast_llama.h` + its `nn.h` CPU compute foundation).
 
 ---
 
@@ -57,7 +57,6 @@ Component breakdown for `fast_llama` (`pp5` + `tg12`):
 - `libm` and `pthread`
 - Model: [`Qwen4-35B-A3B-Q3_K_M.gguf`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) placed at `models/Qwen4-35B-A3B-Q3_K_M.gguf` (gitignored)
 - Optional (for side-by-side comparison): `llama.cpp` cloned and built in `llama.cpp/build/bin/` (gitignored)
-- Optional (for `gui` target): Raylib (`./include` and `./lib/libraylib.a`)
 
 ---
 
@@ -66,7 +65,7 @@ Component breakdown for `fast_llama` (`pp5` + `tg12`):
 ### 1. Build `fast_llama`
 
 ```bash
-make fast_llama
+make
 ```
 
 ### 2. Chat interactively (side-by-side with `llama.cpp`)
@@ -166,20 +165,17 @@ It is the country's largest city and serves as the seat of government,
 |---|---|
 | `fast_llama.h` | Single-header C11 LLM inference engine (`qwen4exp`, GGUF v3 loader, BPE tokenizer, AVX2+FMA quant kernels, RAM/NVMe streaming, MTP) |
 | `fast_llama.c` | CLI driver with interactive multi-turn chat, single-shot generation, timings, and `--bench` profiler |
-| `nn.h` | Single-header CPU neural network foundation (aligned arena, pinned thread pool, dynamic work-stealing `nnPoolRunDynamic`, AVX2+FMA vector ops, MLP engine) |
+| `nn.h` | Single-header CPU neural network foundation (aligned arena, pinned thread pool, dynamic work-stealing `nnPoolRunDynamic`, AVX2+FMA vector ops) |
 | `tests/test_fast_llama.c` | ASan/UBSan unit tests for `nn.h` Layer 1 additions, all 9 quantized kernels, PLE hashing, and partial RoPE |
-| `bench/compare_llama.sh` | Reproducible head-to-head comparison script (`fast_llama` vs `llama.cpp`) |
 | `tests/test_nn.c` | ASan/UBSan unit tests for `nn.h` |
-| `bench/bench_nn.c` | `nn.h` throughput, GFLOPS, and thread-scaling benchmark suite |
-| `bench/bench_pytorch.py` | Matching PyTorch benchmark script for `nn.h` |
-| `mnist.h`, `mnist_trainer.c`, `mnist_tester.c`, `gui.c` | Bundled MNIST tooling & Raylib GUI from `nn.h` |
-| `Makefile` | Build, test, benchmark, and chat targets (`fast_llama`, `chat-fast`, `chat-llama`, `test-fast-llama`, `compare-llama`) |
+| `bench/compare_llama.sh` | Reproducible head-to-head comparison script (`fast_llama` vs `llama.cpp`) |
+| `Makefile` | Build, test, benchmark, and chat targets (`all`/`fast_llama`, `chat-fast`, `chat-llama`, `test-fast-llama`, `compare-llama`) |
 
 ---
 
 ## Origin, Inspiration & AI Assistance
 
-This project started as a fork of [`basic_nn`](https://github.com/yu0nes/basic_nn) (`nn.h`), originally inspired by [Tsoding's neural networks in C series](https://www.youtube.com/playlist?list=PLpM-Dvs8t0VZPZKggcql-MmjaBdZKeDMw). It was then evolved into `fast_llama` to push single-header C CPU inference on modern hybrid MoE models (`Qwen4-35B-A3B`).
+This project started as a fork of [`basic_nn`](https://github.com/yu0nes/basic_nn) (`nn.h`), originally inspired by [Tsoding's neural networks in C series](https://www.youtube.com/playlist?list=PLpM-Dvs8t0VZPZKggcql-MmjaBdZKeDMw). It was then stripped down and evolved into `fast_llama` to push single-header C CPU inference on modern hybrid MoE models (`Qwen4-35B-A3B`).
 
 AI assistance was used for parts of the repository, including the `fast_llama.h`/`fast_llama.c` implementation, AVX2+FMA optimizations, bug fixes, tests, benchmark scripts, and documentation.
 
