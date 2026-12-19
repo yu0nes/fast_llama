@@ -584,8 +584,14 @@
     try {
       const r = await fetch("/api/defaults");
       defaults = await r.json();
+      const validModels = new Set((defaults.models || []).map((m) => m.path));
       for (const b of ["fast", "llama"]) {
-        engineDraft[b] = { ...defaults.defaults[b], ...(state.engine[b] || {}) };
+        const saved = { ...(state.engine[b] || {}) };
+        if (saved.model && validModels.size && !validModels.has(saved.model)) {
+          saved.model = defaults.defaults[b].model;
+          if (state.engine[b]) { state.engine[b].model = saved.model; saveState(); }
+        }
+        engineDraft[b] = { ...defaults.defaults[b], ...saved };
       }
       renderEngineForm();
     } catch (e) {
