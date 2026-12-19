@@ -96,6 +96,7 @@ int main(int argc, char **argv) {
   bool tokenize_only = false, bench = false, enable_mtp = false;
   bool show_timings = true;
   bool use_ple_pread = true, prefetch_experts = true, warm_dense = true;
+  bool fast_lmhead = true;
   bool n_gen_explicit = false;
   int n_gen = 64;
   uint32_t max_ctx = 4096;
@@ -124,6 +125,7 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[i], "--no-ple-pread") == 0) use_ple_pread = false;
     else if (strcmp(argv[i], "--no-prefetch") == 0) prefetch_experts = false;
     else if (strcmp(argv[i], "--no-warm-dense") == 0) warm_dense = false;
+    else if (strcmp(argv[i], "--exact-lmhead") == 0) fast_lmhead = false;
     else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(argv[0]); return 0; }
     else { fprintf(stderr, "Unknown option: %s\n", argv[i]); usage(argv[0]); return 1; }
   }
@@ -143,6 +145,7 @@ int main(int argc, char **argv) {
   if (!flModelLoad(&model, model_path, use_ple_pread, prefetch_experts, warm_dense)) {
     return 1;
   }
+  model.fast_lmhead = fast_lmhead;
   getT(&t1);
   double load_ms = (t1 - t0) * 1000.0;
 
@@ -337,6 +340,7 @@ int main(int argc, char **argv) {
     printf("  ple_pread:      %s\n", ctx.use_ple_pread ? "on" : "off");
     printf("  prefetch:       %s\n", ctx.prefetch_experts ? "on" : "off");
     printf("  warm_dense:     %s\n", model.warm_dense ? "on" : "off");
+    printf("  fast_lmhead:    %s\n", model.fast_lmhead ? "on" : "off");
     printf("  mtp:            %s\n", ctx.enable_mtp ? "on" : "off");
     printf("  load_ms:        %.1f ms\n", ctx.stats.load_ms);
     printf("  ttft_ms:        %.1f ms\n", ctx.stats.ttft_ms);
